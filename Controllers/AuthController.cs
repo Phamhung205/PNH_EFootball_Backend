@@ -10,6 +10,7 @@ using Appwebbongda.Services;
 using Google.Apis.Auth;
 using System;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace Appwebbongda.Controllers
@@ -187,8 +188,12 @@ namespace Appwebbongda.Controllers
         [HttpPost("login/external")]
         public async Task<IActionResult> ExternalLogin([FromBody] ExternalAuthDto dto)
         {
+            // Facebook: xu ly rieng (xac minh accessToken qua Graph API)
+            if (string.Equals(dto.Provider, "Facebook", StringComparison.OrdinalIgnoreCase))
+                return await FacebookLogin(dto);
+
             if (!string.Equals(dto.Provider, "Google", StringComparison.OrdinalIgnoreCase))
-                return BadRequest(new { success = false, message = "Hien chi ho tro dang nhap Google." });
+                return BadRequest(new { success = false, message = "Chi ho tro dang nhap Google hoac Facebook." });
 
             if (string.IsNullOrEmpty(dto.IdToken))
                 return BadRequest(new { success = false, message = "Thieu idToken tu Google." });
@@ -248,6 +253,120 @@ namespace Appwebbongda.Controllers
             {
                 success = true,
                 message = "Dang nhap Google thanh cong.",
+                data = new { token, user = new { user.Id, user.FullName, user.Email, user.Role, user.AvatarUrl, user.Plan, user.PlanExpiry } }
+            });
+        }
+
+        // ---------- FACEBOOK LOGIN ----------
+        // Cau hinh (bien moi truong tren Northflank):
+        //   Facebook__AppId      = App ID (Meta for Developers -> Settings -> Basic)
+        //   Facebook__AppSecret  = App Secret (cung cho do) - TUYET DOI KHONG dua len frontend/GitHub
+        //
+        // Luong: frontend dung Facebook JS SDK lay accessToken -> POST /api/Auth/login/external
+        //        { provider: "Facebook", accessToken }
+        //        Backend KHONG tin token tu client: goi debug_token de chung minh token
+        //        cap cho DUNG app cua minh, roi moi lay thong tin nguoi dung.
+        private static readonly HttpClient _fbHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        private const string FbGraph = "https://graph.facebook.com/v21.0";
+
+        private async Task<IActionResult> FacebookLogin(ExternalAuthDto dto)
+        {
+            var appId = _config["Facebook:AppId"]?.Trim();
+            var appSecret = _config["Facebook:AppSecret"]?.Trim();
+            if (string.IsNullOrEmpty(appId) || string.IsNullOrEmpty(appSecret))
+            {
+                Console.WriteLine("[FB-LOGIN] Chua cau hinh Facebook__AppId / Facebook__AppSecret.");
+                return StatusCode(501, new { success = false, code = "FB_NOT_CONFIGURED", message = "Đăng nhập Facebook chưa được cấu hình trên máy chủ." });
+            }
+
+            var accessToken = dto.AccessToken?.Trim();
+            if (string.IsNullOrEmpty(accessToken))
+                return BadRequest(new { success = false, message = "Thiếu accessToken từ Facebook." });
+
+            string fbId, name, email;
+            string? picture = null;
+            try
+            {
+                // 1) Xac minh token: hop le + dung app cua minh
+                var dbgUrl = $"{FbGraph}/debug_token?input_token={Uri.EscapeDataString(accessToken)}" +
+                             $"&access_token={Uri.EscapeDataString(appId + "|" + appSecret)}";
+                using var dbgDoc = JsonDocument.Parse(await _fbHttp.GetStringAsync(dbgUrl));
+                var d = dbgDoc.RootElement.GetProperty("data");
+
+                var isValid = d.TryGetProperty("is_valid", out var v) && v.GetBoolean();
+                var tokenApp = d.TryGetProperty("app_id", out var a) ? a.GetString() : null;
+                var tokenUser = d.TryGetProperty("user_id", out var u) ? u.GetString() : null;
+                if (!isValid || tokenApp != appId || string.IsNullOrEmpty(tokenUser))
+                    return Unauthorized(new { success = false, message = "accessToken Facebook không hợp lệ." });
+
+                // 2) Lay thong tin nguoi dung
+                var meUrl = $"{FbGraph}/me?fields=id,name,email,picture.type(large)&access_token={Uri.EscapeDataString(accessToken)}";
+                using var meDoc = JsonDocument.Parse(await _fbHttp.GetStringAsync(meUrl));
+                var me = meDoc.RootElement;
+
+                fbId = me.GetProperty("id").GetString() ?? "";
+                if (fbId != tokenUser)   // chong gia mao: id phai khop voi chu so huu token
+                    return Unauthorized(new { success = false, message = "accessToken Facebook không hợp lệ." });
+
+                name = me.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                email = me.TryGetProperty("email", out var e) ? e.GetString() ?? "" : "";
+                if (me.TryGetProperty("picture", out var pic) && pic.TryGetProperty("data", out var pd)
+                    && pd.TryGetProperty("url", out var pu))
+                    picture = pu.GetString();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[FB-LOGIN-ERROR] {ex.Message}");
+                return Unauthorized(new { success = false, message = "Không xác minh được tài khoản Facebook. Vui lòng thử lại." });
+            }
+
+            email = email.Trim();
+            if (string.IsNullOrEmpty(email))
+                return UnprocessableEntity(new
+                {
+                    success = false,
+                    code = "FB_NO_EMAIL",
+                    message = "Tài khoản Facebook không chia sẻ email. Hãy cho phép quyền Email khi đăng nhập, hoặc đăng ký bằng email/mật khẩu."
+                });
+
+            var user = await _context.Users.FirstOrDefaultAsync(u =>
+                (u.Provider == "Facebook" && u.ProviderId == fbId) || u.Email == email);
+
+            if (user == null)
+            {
+                user = new User
+                {
+                    FullName = string.IsNullOrWhiteSpace(name) ? email : name,
+                    Email = email,
+                    PasswordHash = HashPassword(Guid.NewGuid().ToString()),
+                    Provider = "Facebook",
+                    ProviderId = fbId,
+                    // KHONG cap quyen Admin qua Facebook (khac Google): Admin chi dang nhap bang cach da xac thuc khac.
+                    Role = "User",
+                    AvatarUrl = picture,
+                    CreatedAt = DateTime.UtcNow
+                };
+                _context.Users.Add(user);
+                await _context.SaveChangesAsync();
+            }
+            else if (string.IsNullOrEmpty(user.Provider))
+            {
+                // Tai khoan dang ky bang email/mat khau trung email Facebook -> noi tai khoan, giu nguyen Role.
+                user.Provider = "Facebook";
+                user.ProviderId = fbId;
+                if (string.IsNullOrEmpty(user.AvatarUrl)) user.AvatarUrl = picture;
+                await _context.SaveChangesAsync();
+            }
+
+            if (_subscription.ApplyExpiryIfNeeded(user))
+                await _context.SaveChangesAsync();
+
+            var token = _jwtService.GenerateToken(user);
+            await _notifications.RecordLoginAsync(user);
+            return Ok(new
+            {
+                success = true,
+                message = "Dang nhap Facebook thanh cong.",
                 data = new { token, user = new { user.Id, user.FullName, user.Email, user.Role, user.AvatarUrl, user.Plan, user.PlanExpiry } }
             });
         }

@@ -45,7 +45,7 @@ public sealed class TikTokDownloaderController(
     [HttpPost("resolve")]
     public async Task<IActionResult> Resolve(ResolveRequest request, CancellationToken cancellationToken)
     {
-        if (!TryVideoUrl(request.Url, out var videoUrl))
+        if (!TryVideoUrl(ExtractUrl(request.Url), out var videoUrl))
             return BadRequest(new { message = "Vui lòng nhập link video TikTok hợp lệ (https://...)." });
 
         var owner = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
@@ -63,7 +63,10 @@ public sealed class TikTokDownloaderController(
             var client = clients.CreateClient("tiktok-downloader");
             using var response = await client.PostAsync(ProviderEndpoint, form, timeout.Token);
             if (!response.IsSuccessStatusCode)
+            {
+                logger.LogWarning("TikTok resolve: provider returned HTTP {Status}", (int)response.StatusCode);
                 return StatusCode(502, new { message = "Dịch vụ lấy video đang bận. Vui lòng thử lại sau." });
+            }
 
             await using var body = await response.Content.ReadAsStreamAsync(timeout.Token);
             using var json = await JsonDocument.ParseAsync(body, cancellationToken: timeout.Token);
@@ -97,8 +100,14 @@ public sealed class TikTokDownloaderController(
             Response.Headers.CacheControl = "no-store";
             return Ok(new
             {
-                downloadToken = ticket, fileName, title = Text(data, "title"), author,
-                coverUrl = cover, duration = Number(data, "duration"), sizeBytes = size,
+                downloadToken = ticket,
+                downloadUrl = $"/api/admin/tiktok/file/{ticket}",
+                fileName,
+                title = Text(data, "title"),
+                author,
+                coverUrl = cover,
+                duration = Number(data, "duration"),
+                sizeBytes = size,
                 quality = string.IsNullOrWhiteSpace(hd) ? "SD" : "HD"
             });
         }
@@ -113,6 +122,7 @@ public sealed class TikTokDownloaderController(
         }
     }
 
+    // Desktop: POST + JWT (giu tuong thich). Dien thoai: dung GET file/{token} ben duoi.
     [HttpPost("download")]
     public async Task<IActionResult> Download(DownloadRequest request, CancellationToken cancellationToken)
     {
@@ -121,27 +131,58 @@ public sealed class TikTokDownloaderController(
             || ticket is null || ticket.Owner != owner)
             return NotFound(new { message = "Link tải đã hết hạn. Bấm “Lấy video” để tạo link mới." });
 
-        FileStream? file = null;
+        return await StreamTicket(ticket, cancellationToken);
+    }
+
+    // DIEN THOAI: trinh duyet tai thang ve may (download manager) - khong qua bo nho JavaScript,
+    // khong can header Authorization. Quyen truy cap = token ngau nhien 192-bit do admin vua tao
+    // (het han sau 15 phut), nen day la "capability URL" chi chua video TikTok cong khai.
+    [HttpGet("file/{token}")]
+    [AllowAnonymous]
+    [DisableRateLimiting]
+    public async Task<IActionResult> DownloadFile(string token, CancellationToken cancellationToken)
+    {
+        if (!Regex.IsMatch(token ?? "", "^[A-F0-9]{48}$")
+            || !cache.TryGetValue<DownloadTicket>($"tiktok:{token}", out var ticket) || ticket is null)
+            return NotFound(new { message = "Link tải đã hết hạn. Quay lại web, bấm “Lấy video” để tạo link mới." });
+
+        return await StreamTicket(ticket, cancellationToken);
+    }
+
+    // PHAT TRUC TIEP tu CDN ve client (truoc day: tai het ve file tam tren server roi moi gui,
+    // client doi lau khong co byte nao -> proxy/mang di dong cat ket noi -> loi 502/504).
+    private async Task<IActionResult> StreamTicket(DownloadTicket ticket, CancellationToken cancellationToken)
+    {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+            timeout.CancelAfter(TimeSpan.FromMinutes(5));
             var client = clients.CreateClient("tiktok-downloader");
             using var response = await GetMedia(client, ticket.MediaUrl, timeout.Token);
             if (response is null || !response.IsSuccessStatusCode)
+            {
+                logger.LogWarning("TikTok media fetch failed: HTTP {Status} host={Host}",
+                    response is null ? 0 : (int)response.StatusCode, ticket.MediaUrl.Host);
                 return StatusCode(502, new { message = "Link video không còn khả dụng. Bấm “Lấy video” rồi thử lại." });
+            }
 
-            var mediaType = response.Content.Headers.ContentType?.MediaType;
-            if (mediaType is not ("video/mp4" or "application/octet-stream"))
+            var mediaType = response.Content.Headers.ContentType?.MediaType ?? "";
+            if (!(mediaType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+                  || mediaType.Contains("octet-stream", StringComparison.OrdinalIgnoreCase)))
+            {
+                logger.LogWarning("TikTok media unexpected content-type: {Type}", mediaType);
                 return StatusCode(502, new { message = "Dịch vụ trả về định dạng không phải video MP4." });
-            if (response.Content.Headers.ContentLength > MaxVideoBytes)
+            }
+
+            var length = response.Content.Headers.ContentLength;
+            if (length > MaxVideoBytes)
                 return StatusCode(413, new { message = "Video vượt giới hạn tải 100 MB." });
 
-            // A bounded temporary file avoids buffering a large MP4 in server memory.
-            // ASP.NET disposes the returned stream; DeleteOnClose removes the temporary file.
-            file = new FileStream(Path.Combine(Path.GetTempPath(), $"pnh-tiktok-{Guid.NewGuid():N}.tmp"),
-                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920,
-                FileOptions.Asynchronous | FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+            Response.Headers.CacheControl = "no-store";
+            Response.ContentType = "video/mp4";
+            Response.Headers.ContentDisposition = $"attachment; filename=\"{ticket.FileName}\"";
+            if (length.HasValue) Response.ContentLength = length;
+
             await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
             var buffer = new byte[81920];
             long total = 0;
@@ -149,30 +190,23 @@ public sealed class TikTokDownloaderController(
             while ((read = await source.ReadAsync(buffer, timeout.Token)) > 0)
             {
                 total += read;
-                if (total > MaxVideoBytes)
-                    return StatusCode(413, new { message = "Video vượt giới hạn tải 100 MB." });
-                await file.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+                if (total > MaxVideoBytes) { HttpContext.Abort(); return new EmptyResult(); }
+                await Response.Body.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
             }
-            if (total == 0) return StatusCode(502, new { message = "Video trả về trống. Vui lòng lấy video lại." });
-
-            file.Position = 0;
-            Response.Headers.CacheControl = "no-store";
-            var result = File(file, "video/mp4", ticket.FileName);
-            file = null; // Ownership moves to FileStreamResult.
-            return result;
+            if (total == 0 && !Response.HasStarted)
+                return StatusCode(502, new { message = "Video trả về trống. Vui lòng lấy video lại." });
+            return new EmptyResult();
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            if (Response.HasStarted) { HttpContext.Abort(); return new EmptyResult(); }
             return StatusCode(504, new { message = "Tải video quá lâu. Vui lòng thử lại." });
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            logger.LogWarning("TikTok download failed: {ErrorType}", ex.GetType().Name);
+            logger.LogWarning("TikTok download failed: {ErrorType} {Message}", ex.GetType().Name, ex.Message);
+            if (Response.HasStarted) { HttpContext.Abort(); return new EmptyResult(); }
             return StatusCode(502, new { message = "Tải video thất bại. Vui lòng thử lại." });
-        }
-        finally
-        {
-            if (file is not null) await file.DisposeAsync();
         }
     }
 
@@ -181,7 +215,10 @@ public sealed class TikTokDownloaderController(
         for (var attempt = 0; attempt < 4; attempt++)
         {
             if (!TryMediaUrl(uri.AbsoluteUri, out _)) return null;
-            var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+            req.Headers.Referrer = new Uri("https://www.tikwm.com/");
+            req.Headers.TryAddWithoutValidation("Accept", "video/mp4,video/*;q=0.9,*/*;q=0.8");
+            var response = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308)) return response;
             var location = response.Headers.Location;
             response.Dispose();
@@ -189,6 +226,14 @@ public sealed class TikTokDownloaderController(
             uri = location.IsAbsoluteUri ? location : new Uri(uri, location);
         }
         return null;
+    }
+
+    // Dien thoai: nut "Chia se" cua TikTok copy ca cau chu kem link -> lay ra link https dau tien.
+    private static string ExtractUrl(string? value)
+    {
+        var text = value?.Trim() ?? "";
+        var match = Regex.Match(text, @"https?://[^\s]+", RegexOptions.IgnoreCase);
+        return match.Success ? match.Value.TrimEnd('.', ',', ')', ']', '!', '?', '"', '\'') : text;
     }
 
     private static bool TryVideoUrl(string value, out Uri? uri)

@@ -141,7 +141,7 @@ builder.Services.AddMemoryCache();
 builder.Services.AddHttpClient("tiktok-downloader", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(100);
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("PNHFootball/1.0");
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36");
 }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
 {
     AllowAutoRedirect = false
