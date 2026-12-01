@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using Appwebbongda.Hubs;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Appwebbongda.Data;
@@ -18,14 +20,21 @@ namespace Appwebbongda.Controllers
     public class KnockoutController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IHubContext<RealtimeHub> _hub;
 
         // Cac tran knockout co Round >= KNOCKOUT_BASE de phan biet voi vong bang.
         private const int KNOCKOUT_BASE = 100;
 
-        public KnockoutController(AppDbContext context)
+        public KnockoutController(AppDbContext context, IHubContext<RealtimeHub> hub)
         {
             _context = context;
+            _hub = hub;
         }
+
+        // REALTIME: bao cho moi nguoi dang xem giai nay tai lai so do knockout
+        private Task NotifyKnockout(int tournamentId) =>
+            _hub.Clients.Group(RealtimeGroups.Tournament(tournamentId))
+                .SendAsync("TournamentUpdated", new { tournamentId, kind = "knockout" });
 
         /// <summary>
         /// Chan neu giai CHUA KICH HOAT (chua tra phi).
@@ -747,6 +756,8 @@ namespace Appwebbongda.Controllers
                 // Neu day la tran BAN KET (vong ap chot) -> day doi THUA vao tran tranh hang 3
                 await HandleThirdPlace(tournamentId, match, winnerId.Value);
             }
+
+            await NotifyKnockout(tournamentId);
 
             var data = await GetKnockoutMatches(tournamentId);
             return Ok(new { success = true, message = "Da luu ti so.", data });

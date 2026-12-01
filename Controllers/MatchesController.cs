@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using Appwebbongda.Hubs;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Appwebbongda.Data;
@@ -15,11 +17,18 @@ namespace Appwebbongda.Controllers
     public class MatchesController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IHubContext<RealtimeHub> _hub;
 
-        public MatchesController(AppDbContext context)
+        public MatchesController(AppDbContext context, IHubContext<RealtimeHub> hub)
         {
             _context = context;
+            _hub = hub;
         }
+
+        // REALTIME: bao cho moi nguoi dang xem giai nay tai lai lich / ti so / bang xep hang
+        private Task NotifyTournament(int tournamentId) =>
+            _hub.Clients.Group(RealtimeGroups.Tournament(tournamentId))
+                .SendAsync("TournamentUpdated", new { tournamentId, kind = "matches" });
 
         /// <summary>
         /// Chan neu giai CHUA KICH HOAT (chua tra phi).
@@ -182,6 +191,7 @@ namespace Appwebbongda.Controllers
 
             _context.Matches.AddRange(newMatches);
             await _context.SaveChangesAsync();
+            await NotifyTournament(tournamentId);
 
             return Ok(new
             {
@@ -287,6 +297,8 @@ namespace Appwebbongda.Controllers
                     .Include(m => m.AwayTeam)
                     .FirstOrDefaultAsync(m => m.MatchId == id);
 
+                await NotifyTournament(match.TournamentId);
+
                 return Ok(new { success = true, message = "Cập nhật tỉ số thành công!", data = updated });
             }
             catch (Exception ex)
@@ -318,6 +330,7 @@ namespace Appwebbongda.Controllers
 
             _context.Matches.Remove(match);
             await _context.SaveChangesAsync();
+            await NotifyTournament(match.TournamentId);
 
             return Ok(new { success = true, message = "Xóa trận đấu thành công!" });
         }
@@ -337,6 +350,8 @@ namespace Appwebbongda.Controllers
             // Cach cu qua cham voi DB MonsterASP -> timeout. Cach nay nhanh gap nhieu lan.
             var soXoa = await _context.Database.ExecuteSqlRawAsync(
                 "DELETE FROM Matches WHERE TournamentId = {0}", tournamentId);
+
+            await NotifyTournament(tournamentId);
 
             return Ok(new { success = true, message = $"Đã xóa {soXoa} trận trong lịch thi đấu." });
         }

@@ -14,6 +14,7 @@ using Microsoft.IdentityModel.Tokens;
 using Appwebbongda.Data;
 using Appwebbongda.Services;
 using Appwebbongda.Models;
+using Appwebbongda.Hubs;
 
 var builder =
     WebApplication.CreateBuilder(
@@ -138,6 +139,9 @@ builder.Services
     .AddHttpClient();
 
 builder.Services.AddMemoryCache();
+
+// REALTIME (SignalR): co san trong ASP.NET Core, khong ton them dich vu/goi nao
+builder.Services.AddSignalR();
 builder.Services.AddHttpClient("tiktok-downloader", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(100);
@@ -214,6 +218,30 @@ builder.Services
                                     jwtKey
                                 )
                         )
+                };
+
+            // WebSocket khong gui duoc header Authorization -> SignalR gui token qua ?access_token=
+            options.Events =
+                new JwtBearerEvents
+                {
+                    OnMessageReceived =
+                        context =>
+                        {
+                            var accessToken =
+                                context.Request.Query["access_token"];
+
+                            if (
+                                !string.IsNullOrEmpty(accessToken)
+                                &&
+                                context.HttpContext.Request.Path
+                                    .StartsWithSegments("/hubs")
+                            )
+                            {
+                                context.Token = accessToken;
+                            }
+
+                            return Task.CompletedTask;
+                        }
                 };
         }
     );
@@ -361,6 +389,7 @@ builder.Services
                         )
                         .AllowAnyHeader()
                         .AllowAnyMethod()
+                        .AllowCredentials() // SignalR can
             );
         }
     );
@@ -888,6 +917,8 @@ app.UseAuthorization();
 app.UseRateLimiter();
 
 app.MapControllers();
+
+app.MapHub<RealtimeHub>("/hubs/realtime");
 
 app.MapGet(
     "/",

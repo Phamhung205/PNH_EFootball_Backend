@@ -7,6 +7,8 @@ using Appwebbongda.Data;
 using Appwebbongda.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using Appwebbongda.Hubs;
 using Microsoft.EntityFrameworkCore;
 
 namespace Appwebbongda.Controllers
@@ -16,7 +18,8 @@ namespace Appwebbongda.Controllers
     public class ChatController : ControllerBase
     {
         private readonly AppDbContext _context;
-        public ChatController(AppDbContext context) { _context = context; }
+        private readonly IHubContext<RealtimeHub> _hub;
+        public ChatController(AppDbContext context, IHubContext<RealtimeHub> hub) { _context = context; _hub = hub; }
 
         private int? GetCurrentUserId()
         {
@@ -137,6 +140,17 @@ namespace Appwebbongda.Controllers
 
             // Tra ve tin vua gui (kem ten nguoi gui)
             var user = await _context.Users.FindAsync(uid.Value);
+
+            // REALTIME: day tin cho tat ca nguoi dang mo chat cua giai nay
+            await _hub.Clients.Group(RealtimeGroups.Chat(tournamentId)).SendAsync("ReceiveMessage", new
+            {
+                id = msg.Id,
+                userId = msg.UserId,
+                userName = user?.FullName ?? "Nguoi dung",
+                avatarUrl = user?.AvatarUrl,
+                content = msg.Content,
+                createdAt = msg.CreatedAt
+            });
             return Ok(new
             {
                 success = true,
@@ -164,8 +178,10 @@ namespace Appwebbongda.Controllers
             var msg = await _context.ChatMessages.FindAsync(messageId);
             if (msg == null) return NotFound(new { success = false, message = "Khong tim thay tin nhan." });
 
+            var tId = msg.TournamentId;
             _context.ChatMessages.Remove(msg);
             await _context.SaveChangesAsync();
+            await _hub.Clients.Group(RealtimeGroups.Chat(tId)).SendAsync("MessageDeleted", new { id = messageId });
             return Ok(new { success = true, message = "Da xoa tin nhan." });
         }
     }
