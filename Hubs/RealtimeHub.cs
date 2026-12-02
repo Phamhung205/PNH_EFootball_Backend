@@ -1,9 +1,8 @@
-using Appwebbongda.Data;
+﻿using Appwebbongda.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using System;
-using System.Runtime.Remoting.Contexts;
 using System.Security.Claims;
 using System.Threading.Tasks;
 
@@ -69,5 +68,5 @@ namespace Appwebbongda.Hubs
         }
     }
 }
-// dòng này viết thêm để deploy 
-// viết thêm để build northflank
+// dÃ²ng nÃ y viáº¿t thÃªm Ä‘á»ƒ deploy 
+// viáº¿t thÃªm Ä‘á»ƒ build northflank
