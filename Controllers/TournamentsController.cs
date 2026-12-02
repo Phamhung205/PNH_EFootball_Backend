@@ -54,6 +54,13 @@ namespace Appwebbongda.Controllers
         ///   duoi 32 doi     -> 15.000d
         ///   tu 32 doi tro len -> 25.000d
         /// </summary>
+        // Logo duoc tra ve dang link noi bo (/api/Tournaments/{id}/logo?v=..) de danh sach khong phai
+        // gui base64 nang. Neu frontend gui nguoc link nay khi luu -> BO QUA, giu nguyen anh trong DB.
+        private static bool LaLinkLogoNoiBo(string? v) =>
+            !string.IsNullOrEmpty(v) && v.Length < 300
+            && v.Contains("/api/Tournaments/", StringComparison.OrdinalIgnoreCase)
+            && v.Contains("/logo", StringComparison.OrdinalIgnoreCase);
+
         public static int TinhPhiKichHoat(int maxTeams)
             => maxTeams >= LARGE_THRESHOLD ? FEE_LARGE : FEE_SMALL;
 
@@ -192,7 +199,7 @@ namespace Appwebbongda.Controllers
             }
 
             // Join sang Users de lay ten nguoi tao (left join: giai cu co the khong co nguoi tao)
-            var tournaments = await query
+            var rows = await query
                 .GroupJoin(_context.Users,
                     t => t.CreatedByUserId,
                     u => u.Id,
@@ -209,7 +216,9 @@ namespace Appwebbongda.Controllers
                         x.t.NumberOfGroups,
                         x.t.TeamsAdvancingPerGroup,
                         x.t.StartDate,
-                        x.t.LogoUrl,
+                        // KHONG doc base64 vao RAM: chi lay link ngoai (neu co) va do dai anh
+                        LogoExternal = (x.t.LogoUrl != null && !x.t.LogoUrl.StartsWith("data:")) ? x.t.LogoUrl : null,
+                        LogoLen = (x.t.LogoUrl != null && x.t.LogoUrl.StartsWith("data:")) ? x.t.LogoUrl.Length : 0,
                         x.t.Season,
                         x.t.SystemCompetition,
                         x.t.AllowRegistration,
@@ -227,6 +236,31 @@ namespace Appwebbongda.Controllers
                         TeamCount = _context.Teams.Count(te => te.TournamentId == x.t.TournamentId)
                     })
                 .ToListAsync();
+
+            // Anh bia: tra ve link nho /api/Tournaments/{id}/logo?v=<do dai>, trinh duyet tu cache
+            var tournaments = rows.Select(r => new
+            {
+                r.TournamentId,
+                r.Name,
+                r.Format,
+                r.Status,
+                r.Description,
+                r.MaxTeams,
+                r.NumberOfGroups,
+                r.TeamsAdvancingPerGroup,
+                r.StartDate,
+                LogoUrl = r.LogoExternal ?? (r.LogoLen > 0 ? $"/api/Tournaments/{r.TournamentId}/logo?v={r.LogoLen}" : null),
+                r.Season,
+                r.SystemCompetition,
+                r.AllowRegistration,
+                r.ChatEnabled,
+                r.RatingSum,
+                r.RatingCount,
+                r.CreatedByUserId,
+                r.CreatedByName,
+                r.CreatedByAvatar,
+                r.TeamCount
+            }).ToList();
 
             return Ok(new { success = true, data = tournaments });
         }
@@ -261,6 +295,7 @@ namespace Appwebbongda.Controllers
             if (!string.IsNullOrEmpty(dto.SystemCompetition) && !SystemCompetitions.IsValid(dto.SystemCompetition))
                 return BadRequest(new { success = false, message = "Giải hệ thống không hợp lệ." });
 
+            if (LaLinkLogoNoiBo(dto.LogoUrl)) dto.LogoUrl = null;
             var logoErr = KiemTraLogo(dto.LogoUrl);
             if (logoErr != null) return logoErr;
 
@@ -349,6 +384,7 @@ namespace Appwebbongda.Controllers
             if (!string.IsNullOrEmpty(dto.SystemCompetition) && !SystemCompetitions.IsValid(dto.SystemCompetition))
                 return BadRequest(new { success = false, message = "Giải hệ thống không hợp lệ." });
 
+            if (LaLinkLogoNoiBo(dto.LogoUrl)) dto.LogoUrl = null;
             var logoErrU = KiemTraLogo(dto.LogoUrl);
             if (logoErrU != null) return logoErrU;
 
@@ -386,6 +422,38 @@ namespace Appwebbongda.Controllers
             catch (InvalidOperationException ex) { return BadRequest(new { success = false, message = ex.Message }); }
             await _context.SaveChangesAsync();
             return Ok(new { success = true, message = "Cập nhật giải đấu thành công!", data = tournament });
+        }
+
+        /// <summary>
+        /// GET /api/tournaments/{id}/logo — Tra anh bia giai dang file anh that (cache o trinh duyet).
+        /// </summary>
+        [HttpGet("{id:int}/logo")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetLogo(int id)
+        {
+            var logo = await _context.Tournaments.AsNoTracking()
+                .Where(t => t.TournamentId == id)
+                .Select(t => t.LogoUrl)
+                .FirstOrDefaultAsync();
+
+            if (string.IsNullOrEmpty(logo) || !logo.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                return NotFound();
+
+            var comma = logo.IndexOf(',');
+            if (comma < 0) return NotFound();
+
+            var mime = logo.Substring(5, comma - 5).Split(';')[0].Trim().ToLowerInvariant();
+            if (!mime.StartsWith("image/")) mime = "image/png";
+
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(logo.Substring(comma + 1)); }
+            catch { return NotFound(); }
+
+            Response.Headers["Cache-Control"] = "public, max-age=600";
+            Response.Headers["Access-Control-Allow-Origin"] = "*";   // cho phep xuat anh (canvas) tu web khac domain
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+            Response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+            return File(bytes, mime);
         }
 
         /// <summary>
