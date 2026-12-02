@@ -112,13 +112,10 @@ namespace Appwebbongda.Controllers
             if (userExists)
                 return Conflict(new { success = false, message = "Email nay da duoc su dung." });
 
-            // Kiem tra cau hinh Brevo ngay tai controller de khong bi bao thanh cong gia.
-            var brevoApiKey = _config["Brevo:ApiKey"];
-            var brevoFrom = _config["Brevo:From"];
-
-            if (string.IsNullOrWhiteSpace(brevoApiKey) || string.IsNullOrWhiteSpace(brevoFrom))
+            // Kiem tra cau hinh Mailjet ngay tai controller de khong bi bao thanh cong gia.
+            if (!EmailSender.IsConfigured(_config))
             {
-                Console.WriteLine("[OTP-REGISTER] Thieu cau hinh Brevo:ApiKey hoac Brevo:From.");
+                Console.WriteLine("[OTP-REGISTER] Thieu cau hinh Mailjet:ApiKey / Mailjet:SecretKey / Mailjet:From.");
                 return StatusCode(500, new
                 {
                     success = false,
@@ -490,13 +487,10 @@ namespace Appwebbongda.Controllers
                 });
             }
 
-            // Kiem tra cau hinh Brevo truoc khi tao OTP.
-            var brevoApiKey = _config["Brevo:ApiKey"];
-            var brevoFrom = _config["Brevo:From"];
-
-            if (string.IsNullOrWhiteSpace(brevoApiKey) || string.IsNullOrWhiteSpace(brevoFrom))
+            // Kiem tra cau hinh Mailjet truoc khi tao OTP.
+            if (!EmailSender.IsConfigured(_config))
             {
-                Console.WriteLine("[OTP-FORGOT] Thieu cau hinh Brevo:ApiKey hoac Brevo:From.");
+                Console.WriteLine("[OTP-FORGOT] Thieu cau hinh Mailjet:ApiKey / Mailjet:SecretKey / Mailjet:From.");
                 return StatusCode(500, new
                 {
                     success = false,
@@ -509,7 +503,7 @@ namespace Appwebbongda.Controllers
                 var normalizedEmail = email.ToLowerInvariant();
                 var otp = _otpService.GenerateOtp("reset:" + normalizedEmail);
 
-                Console.WriteLine($"[OTP-FORGOT] Dang gui OTP qua Brevo den {email}...");
+                Console.WriteLine($"[OTP-FORGOT] Dang gui OTP qua Mailjet den {email}...");
 
                 await _emailSender.SendEmailAsync(
                     email,

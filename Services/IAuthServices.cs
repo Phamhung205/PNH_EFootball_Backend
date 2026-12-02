@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
@@ -136,54 +138,101 @@ namespace Appwebbongda.Services
         }
     }
 
-    // ========== EMAIL THAT qua BREVO API (cong 443 - Render KHONG chan) ==========
-    // Brevo (Sendinblue): free 300 email/ngay, gui toi MOI email sau khi xac minh sender.
-    // KHONG can domain rieng. Goi qua HTTPS nen chay duoc tren Render.
+    // ========== EMAIL THAT qua MAILJET API (HTTPS cong 443) ==========
+    // Mailjet free: 200 email/ngay (6000/thang). Can XAC MINH email nguoi gui (Sender)
+    // trong Mailjet: Account > Senders & domains.
+    // Bien moi truong (Northflank):
+    //   Mailjet__ApiKey, Mailjet__SecretKey, Mailjet__From, Mailjet__FromName
     public class EmailSender : IEmailSender
     {
         private readonly IConfiguration _config;
-        private static readonly HttpClient _http = new HttpClient();
+        private static readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
 
         public EmailSender(IConfiguration config) => _config = config;
 
+        private static string Clean(string? v) => (v ?? "").Trim().Trim('"', '\'').Trim();
+
+        /// <summary>Da cau hinh du ApiKey + SecretKey + From chua?</summary>
+        public static bool IsConfigured(IConfiguration config) =>
+            !string.IsNullOrWhiteSpace(Clean(config["Mailjet:ApiKey"]))
+            && !string.IsNullOrWhiteSpace(Clean(config["Mailjet:SecretKey"]))
+            && !string.IsNullOrWhiteSpace(Clean(config["Mailjet:From"]));
+
         public async Task SendEmailAsync(string email, string subject, string message)
         {
-            // Cat khoang trang / xuong dong / dau nhay thua khi dan key vao bien moi truong
-            var apiKey = _config["Brevo:ApiKey"]?.Trim().Trim('"', '\'').Trim();   // API key Brevo (xkeysib-...)
-            var fromEmail = _config["Brevo:From"];                // email sender da xac minh trong Brevo
-            var fromName = _config["Brevo:FromName"] ?? "PNH Football";
+            var apiKey = Clean(_config["Mailjet:ApiKey"]);
+            var secret = Clean(_config["Mailjet:SecretKey"]);
+            var fromEmail = Clean(_config["Mailjet:From"]);   // phai la Sender da xac minh trong Mailjet
+            var fromName = Clean(_config["Mailjet:FromName"]);
+            if (string.IsNullOrWhiteSpace(fromName)) fromName = "PNH Football";
 
-            if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(fromEmail))
+            if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(secret) || string.IsNullOrWhiteSpace(fromEmail))
             {
-                Console.WriteLine($"[EMAIL - CHUA CAU HINH BREVO] -> {email} | {subject} | {message}");
-                return;
+                Console.WriteLine($"[EMAIL - CHUA CAU HINH MAILJET] -> {email} | {subject}");
+                throw new InvalidOperationException("Chua cau hinh Mailjet (ApiKey/SecretKey/From).");
             }
 
+            // JsonSerializer giu nguyen ten thuoc tinh (Messages, From, To...) dung chuan Mailjet v3.1
             var payload = new
             {
-                sender = new { name = fromName, email = fromEmail },
-                to = new[] { new { email = email } },
-                subject = subject,
-                textContent = message
+                Messages = new[]
+                {
+                    new
+                    {
+                        From = new { Email = fromEmail, Name = fromName },
+                        To = new[] { new { Email = email } },
+                        Subject = subject,
+                        TextPart = message,
+                        HTMLPart = BuildHtml(message)
+                    }
+                }
             };
-            var json = JsonSerializer.Serialize(payload);
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.brevo.com/v3/smtp/email");
-            req.Headers.Add("api-key", apiKey);
-            req.Headers.Add("accept", "application/json");
-            req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.mailjet.com/v3.1/send");
+            req.Headers.Authorization = new AuthenticationHeaderValue(
+                "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{apiKey}:{secret}")));
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-            var res = await _http.SendAsync(req);
-            var resBody = await res.Content.ReadAsStringAsync();
+            using var res = await _http.SendAsync(req);
+            var body = await res.Content.ReadAsStringAsync();
 
             if (!res.IsSuccessStatusCode)
             {
-                Console.WriteLine($"[BREVO LOI {(int)res.StatusCode}] {resBody}");
-                // Chan doan KHONG lo key: chi in 10 ky tu dau + do dai de biet dang dung key nao
-                Console.WriteLine($"[BREVO KEY] bat dau='{(apiKey.Length >= 10 ? apiKey.Substring(0, 10) : apiKey)}' dodai={apiKey.Length} from='{fromEmail}'");
-                throw new Exception($"Gui email that bai: {(int)res.StatusCode} - {resBody}");
+                // KHONG in key/secret ra log
+                Console.WriteLine($"[MAILJET LOI {(int)res.StatusCode}] {body}");
+                throw new Exception($"Gui email that bai: {(int)res.StatusCode}");
             }
-            Console.WriteLine($"[EMAIL DA GUI qua Brevo] -> {email} | {subject}");
+
+            // Mailjet co the tra 200 nhung tung thu bi loi -> kiem tra Messages[0].Status
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var first = doc.RootElement.GetProperty("Messages")[0];
+                var status = first.GetProperty("Status").GetString();
+                if (!string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine($"[MAILJET TRANG THAI] {status} | {body}");
+                    throw new Exception("Gui email that bai: Mailjet tu choi thu.");
+                }
+            }
+            catch (JsonException) { /* khong doc duoc JSON -> coi nhu da gui (HTTP 2xx) */ }
+            catch (KeyNotFoundException) { }
+
+            Console.WriteLine($"[EMAIL DA GUI qua Mailjet] -> {email} | {subject}");
+        }
+
+        // Email dep: ma OTP 6 so duoc hien to, de doc tren dien thoai
+        private static string BuildHtml(string message)
+        {
+            var safe = WebUtility.HtmlEncode(message);
+            safe = Regex.Replace(safe, @"\b(\d{6})\b",
+                "<div style=\"font-size:32px;font-weight:700;letter-spacing:8px;margin:16px 0;color:#0f766e\">$1</div>");
+            return "<div style=\"font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:auto;padding:24px;"
+                 + "border:1px solid #e5e7eb;border-radius:12px;color:#111827;line-height:1.5\">"
+                 + "<h2 style=\"margin:0 0 12px;color:#0f766e\">PNH Football</h2>"
+                 + "<div>" + safe + "</div>"
+                 + "<p style=\"margin-top:24px;font-size:12px;color:#6b7280\">Email tu dong, vui long khong tra loi.</p>"
+                 + "</div>";
         }
     }
 
