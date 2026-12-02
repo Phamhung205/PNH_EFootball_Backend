@@ -24,6 +24,8 @@ ENV DOTNET_GCgen0MaxBudget=1000000
 ENV DOTNET_GCConserveMemory=7
 ENV DOTNET_TieredPGO=0
 ENV MALLOC_ARENA_MAX=2
+# Tran bo nho heap .NET = 120 MB (gia tri HEX: 7800000). GC se don dep manh tay de khong vuot muc nay
+ENV DOTNET_GCHeapHardLimit=7800000
 EXPOSE 8080
 
 ENTRYPOINT ["dotnet", "Appwebbongda.dll"]
